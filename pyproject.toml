@@ -1,0 +1,22 @@
+[project]
+name = "hr-assistant"
+version = "0.1.0"
+description = "HR Assistant RAG con Chainlit, ChromaDB e Ollama"
+authors = [
+    {name = "Samuele Roda Prosperi",email = "rodaprosperi01@gmail.com"}
+]
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "chainlit (>=2.12.0,<3.0.0)",
+    "chromadb (>=1.5.9,<2.0.0)",
+    "ollama (>=0.6.5,<0.7.0)",
+    "python-dotenv (>=1.2.4,<2.0.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry]
+package-mode = false
