@@ -1,63 +1,37 @@
-import os
-import chromadb
-from chromadb.utils import embedding_functions
 import chainlit as cl
-import ollama
+from config import (
+    CHROMA_DB_DIR,
+    COLLECTION_NAME,
+    CONTEXT_LINES,
+    DOCUMENTS_DIR,
+    EMBEDDING_MODEL,
+    LLM_MODEL,
+    N_RESULTS,
+)
+from document_processor import DocumentProcessor
+from utils import create_prompt, get_system_prompt, stream_chat_response
+from vector_db import VectorDatabase
 
-
-def load_documents(documents_dir: str = "resumes"):
-    documents = []
-    metadatas = []
-    ids = []
-    doc_id = 0
-
-    for filename in sorted(os.listdir(documents_dir)):
-        if filename.endswith(".txt"):
-            filepath = os.path.join(documents_dir, filename)
-            with open(filepath, "r", encoding="utf-8") as file:
-                content = file.read()
-                lines = [line.strip() for line in content.splitlines() if line.strip()]
-                header_info = " | ".join(lines[:6])
-                chunks = content.replace("\n", ".").split("### ")
-                for chunk in chunks:
-                    if chunk.strip():
-                        documents.append(chunk.strip())
-                        metadatas.append({"source": filename, "info": header_info})
-                        ids.append(str(doc_id))
-                        doc_id += 1
-
-    return documents, metadatas, ids
-
-
-ollama_ef = embedding_functions.OllamaEmbeddingFunction(
-    model_name="nomic-embed-text"
+vector_db = VectorDatabase(
+    persist_directory=CHROMA_DB_DIR,
+    collection_name=COLLECTION_NAME,
+    embedding_model=EMBEDDING_MODEL,
 )
 
-chroma_client = chromadb.Client()
-collection = chroma_client.get_or_create_collection(
-    name="CVs",
-    embedding_function=ollama_ef,
-)
-
-if collection.count() == 0:
-    docs, metas, doc_ids = load_documents("resumes")
-    collection.add(documents=docs, metadatas=metas, ids=doc_ids)
+if vector_db.count() == 0:
+    processor = DocumentProcessor(
+        documents_dir=DOCUMENTS_DIR,
+        context_lines=CONTEXT_LINES,
+    )
+    docs, metas, ids = processor.process_documents()
+    vector_db.add_documents(documents=docs, metadatas=metas, ids=ids)
 
 
 @cl.on_chat_start
 def on_chat_start():
     cl.user_session.set(
         "messages",
-        [
-            {
-                "role": "system",
-                "content": (
-                    "Sei un assistente HR specializzato nella selezione del personale. "
-                    "Rispondi in modo chiaro, professionale e sintetico basandoti esclusivamente "
-                    "sul contesto fornito."
-                ),
-            }
-        ],
+        [{"role": "system", "content": get_system_prompt()}],
     )
 
 
@@ -65,29 +39,22 @@ def on_chat_start():
 async def handle_message(message: cl.Message):
     messages = cl.user_session.get("messages", [])
 
-    results = collection.query(query_texts=[message.content], n_results=1)
-    best_doc = results["documents"][0][0]
-    best_meta = results["metadatas"][0][0]
+    results = vector_db.query(query_text=message.content, n_results=N_RESULTS)
+    augmented_prompt = create_prompt(message.content, results)
 
-    prompt = (
-        f"Contesto recuperato dal file {best_meta['source']}:\n"
-        f"{best_doc}\n\n"
-        f"Dati del candidato: {best_meta['info']}\n\n"
-        f"Domanda dell'utente: {message.content}\n"
-        "Individua il candidato più adatto argomentando in base al contesto e riporta "
-        "nome, email e numero di telefono a fine risposta. Se il contesto non è pertinente, "
-        "dichiaralo chiaramente senza inventare informazioni."
-    )
-
-    messages.append({"role": "user", "content": prompt})
+    conversation = messages + [{"role": "user", "content": augmented_prompt}]
 
     response_message = cl.Message(content="")
     await response_message.send()
 
-    stream = ollama.chat(model="llama3.2", messages=messages, stream=True)
-    for chunk in stream:
-        await response_message.stream_token(chunk["message"]["content"])
+    try:
+        stream = stream_chat_response(model=LLM_MODEL, messages=conversation)
+        for chunk in stream:
+            await response_message.stream_token(chunk["message"]["content"])
 
-    messages.append({"role": "assistant", "content": response_message.content})
-    await response_message.update()
-    cl.user_session.set("messages", messages)
+        messages.append({"role": "user", "content": message.content})
+        messages.append({"role": "assistant", "content": response_message.content})
+        await response_message.update()
+        cl.user_session.set("messages", messages)
+    except Exception as exc:
+        await cl.Message(content=f"Errore durante la generazione della risposta: {exc}").send()
